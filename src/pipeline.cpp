@@ -6,6 +6,8 @@
 #include <hivedb/closed_snapshot.hpp>
 #include <hivedb/pipeline.hpp>
 #include <iostream>
+#include <span>
+#include <utility>
 
 namespace hivedb::pipeline {
 namespace {
@@ -104,6 +106,67 @@ struct Capture {
   }
 };
 
+// Stage only the suffix on a normal sync. Prefix verification also stages
+// the prior rows so the destination can compare them before its checkpoint moves.
+U stage_rows(Sink &db, const Capture &c, const Options &opt, U skip) {
+  U delivered = skip, batches = 0;
+  std::vector<Event> buffer;
+  buffer.reserve(opt.batch_rows);
+  db.begin_rows();
+  auto push = [&](const Event &e) {
+    if (e.seq <= skip)
+      return;
+    require(e.seq == delivered + 1, "non-contiguous source", Errc::corrupt);
+    buffer.push_back(e);
+    ++delivered;
+  };
+  auto flush = [&] {
+    if (buffer.empty())
+      return;
+    db.stage(buffer);
+    ++batches;
+    buffer.clear();
+  };
+  if (c.records) {
+    columnar::for_each_batch(
+        *c.records,
+        [&](const auto &batch) {
+          columnar::for_each_record(*batch, [&](U i, const Record &r) {
+            push({i,
+                  r.ingress_ns,
+                  r.exchange_ns,
+                  static_cast<std::uint16_t>(r.kind),
+                  {},
+                  r.payload});
+          });
+          // Payload views borrow storage from this Arrow batch.
+          flush();
+        },
+        opt.batch_rows, opt.batch_bytes);
+  } else {
+    auto rest = c.s.rows().subspan(static_cast<std::size_t>(skip));
+    while (!rest.empty()) {
+      const auto n = std::min(rest.size(), opt.batch_rows);
+      auto batch = columnar::to_arrow(rest.first(n));
+      for (const auto &row : columnar::from_arrow(*batch))
+        push({row.arrival_seq,
+              row.ingress_ns,
+              row.exchange_ns,
+              0,
+              row.value,
+              {}});
+      flush();
+      rest = rest.subspan(n);
+    }
+  }
+  db.end_rows();
+  require(delivered == c.count &&
+              number(scalar(db, "SELECT count(*) FROM hive_pipe_stage")) ==
+                  c.count - skip,
+          "incomplete destination batch", Errc::conflict);
+  return batches;
+}
+
 Report transfer(Sink &db, const Capture &c, const Options &opt) {
   const auto &s = c.s;
   require(s.version() == 2 && !s.degraded() && s.generation() > 0 &&
@@ -115,60 +178,7 @@ Report transfer(Sink &db, const Capture &c, const Options &opt) {
     prepare(db);
     const auto last = c.checkpoint(db);
     const auto skip = opt.verify_prefix ? 0 : last;
-    U delivered = skip, batches = 0;
-    std::vector<Event> buffer;
-    buffer.reserve(opt.batch_rows);
-    db.begin_rows();
-    auto push = [&](const Event &e) {
-      if (e.seq <= skip)
-        return;
-      require(e.seq == delivered + 1, "non-contiguous source", Errc::corrupt);
-      buffer.push_back(e);
-      ++delivered;
-    };
-    auto flush = [&] {
-      if (buffer.empty())
-        return;
-      db.stage(buffer);
-      ++batches;
-      buffer.clear();
-    };
-    if (c.records) {
-      columnar::for_each_batch(
-          *c.records,
-          [&](const auto &batch) {
-            columnar::for_each_record(*batch, [&](U i, const Record &r) {
-              push({i,
-                    r.ingress_ns,
-                    r.exchange_ns,
-                    static_cast<std::uint16_t>(r.kind),
-                    {},
-                    r.payload});
-            });
-            flush();
-          },
-          opt.batch_rows, opt.batch_bytes);
-    } else {
-      auto rest = s.rows().subspan(static_cast<std::size_t>(skip));
-      while (!rest.empty()) {
-        const auto n = std::min(rest.size(), opt.batch_rows);
-        auto batch = columnar::to_arrow(rest.first(n));
-        for (const auto &row : columnar::from_arrow(*batch))
-          push({row.arrival_seq,
-                row.ingress_ns,
-                row.exchange_ns,
-                0,
-                row.value,
-                {}});
-        flush();
-        rest = rest.subspan(n);
-      }
-    }
-    db.end_rows();
-    require(delivered == c.count &&
-                number(scalar(db, "SELECT count(*) FROM hive_pipe_stage")) ==
-                    c.count - skip,
-            "incomplete destination batch", Errc::conflict);
+    const auto batches = stage_rows(db, c, opt, skip);
     const auto bound = std::to_string(last);
     if (opt.verify_prefix && last) {
       auto diff = "SELECT count(*) FROM (SELECT "s + cols +
@@ -178,6 +188,8 @@ Report transfer(Sink &db, const Capture &c, const Options &opt) {
       require(scalar(db, diff) == "0", "destination prefix changed",
               Errc::conflict);
     }
+    // Publish events and their head in the same transaction. A retry after an
+    // uncertain commit can then distinguish a new suffix from an existing one.
     if (last < c.count) {
       db.sql("INSERT INTO "s + events + " SELECT " + c.key + "," + cols +
              " FROM hive_pipe_stage WHERE arrival_seq>" + bound +
@@ -199,7 +211,7 @@ Report transfer(Sink &db, const Capture &c, const Options &opt) {
                   "commit response missing or failed; reconcile with identical "
                   "source pins");
     }
-    return {delivered, c.count - last, batches, s.root()};
+    return {c.count, c.count - last, batches, s.root()};
   } catch (...) {
     db.abort();
     throw;
@@ -239,16 +251,21 @@ int cli(int argc, char **argv, Engine engine, Connect connect) try {
     return 2;
   }
   Options opt{number(argv[2]), parse_digest(argv[3])};
-  for (int i = start; i < argc; ++i) {
-    Text flag = argv[i];
-    if (flag == "--verify-prefix")
+  std::span<char *> args(argv + start, static_cast<std::size_t>(argc - start));
+  while (!args.empty()) {
+    const Text flag = args.front();
+    args = args.subspan(1);
+    if (flag == "--verify-prefix") {
       opt.verify_prefix = true;
-    else if (flag == "--batch-rows" && i + 1 < argc)
-      opt.batch_rows = number(argv[++i]);
-    else if (flag == "--batch-bytes" && i + 1 < argc)
-      opt.batch_bytes = number(argv[++i]);
-    else
-      require(false, "unknown or incomplete option");
+      continue;
+    }
+    require((flag == "--batch-rows" || flag == "--batch-bytes") && !args.empty(),
+            "unknown or incomplete option");
+    const auto limit = number(args.front());
+    require(std::in_range<std::size_t>(limit), "transfer limit out of range");
+    auto &target = flag == "--batch-rows" ? opt.batch_rows : opt.batch_bytes;
+    target = static_cast<std::size_t>(limit);
+    args = args.subspan(1);
   }
   auto db = connect(duck ? argv[4] : "");
   auto result = sync(*db, argv[1], opt);
